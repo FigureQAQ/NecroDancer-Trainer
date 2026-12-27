@@ -7,10 +7,8 @@ import re
 import struct
 import zlib
 
-GAME = Path(os.environ.get(
-    "NECRODANCER_GAME_DIR",
-    r"E:\SteamLibrary\steamapps\common\Crypt of the NecroDancer\Necrodancer64",
-))
+DEFAULT_GAME = Path(__file__).resolve().parents[2] / "Necrodancer64"
+GAME = Path(os.environ.get("NECRODANCER_GAME_DIR", DEFAULT_GAME))
 
 
 def resources():

@@ -52,24 +52,31 @@ def subject():
         finder=SimpleNamespace(find=Mock(return_value=None)),
         variables={
             key: Value(False) for key in (
-                "force_beat", "invincible", "one_hit", "double_damage", "free_shop",
-                "dig_all", "unlock_all", "keep_coins_on_transition",
+                "force_beat", "indicate_exit", "invincible", "one_hit", "double_damage", "free_shop",
+                "dig_all", "unlock_all", "keep_coins_on_transition", "infinite_bombs", "global_vision",
             )
         },
         status=Value(""),
         diamond_value=Value(""),
         diamond_account="",
         save_account_invalidated=False,
-        max_health_value=Value("3"), coins_value=Value("999"),
-        coins_multiplier_value=Value("2"), vision_radius_value=Value("0"),
+        max_health_value=Value("3"), min_health_value=Value("0"), current_health_value=Value("3"),
+        coins_value=Value("999"),
+        coins_multiplier_value=Value("1"), vision_radius_value=Value("0"),
         level_value=Value("1"), item_value=Value("weapon_longsword"),
         character_value=Value("Cadence"), character_search=Value(""),
-        command_id=0, coins_request_id=0, level_request_id=0,
+        command_id=0, coins_request_id=0, health_request_id=0, level_request_id=0,
         item_request_id=0, character_request_id=0,
-        pending_requests={"levelRequest": "0", "itemRequest": "", "characterRequest": ""},
+        character_skin_request_id=0, character_skin_catalog_request_id=0,
+        character_skin_icon_cache={},
+        pending_requests={
+            "levelRequest": "0", "itemRequest": "", "characterRequest": "",
+            "characterSkinRequest": "", "characterSkinCharacter": "",
+            "characterSkinCatalogRequest": "", "worldRequest": "", "worldRequestId": "0",
+        },
         applied_values={
-            "maxHealthValue": "3", "coinsValue": "999",
-            "coinsMultiplier": "2", "visionRadius": "0",
+            "maxHealthValue": "3", "minHealthValue": "0", "currentHealthValue": "3", "coinsValue": "999",
+            "coinsMultiplier": "1", "visionRadius": "0",
         },
     )
     for name in (
@@ -113,23 +120,49 @@ class ConfigTests(unittest.TestCase):
         self.obj.vision_radius_value.set("")
         self.obj.write_config()
         text = self.config.read_text()
-        self.assertIn("coinsMultiplier=2\n", text)
+        self.assertIn("coinsMultiplier=1\n", text)
         self.assertIn("visionRadius=0\n", text)
         self.assertEqual(text.count("invincible="), 1)
+
+    def test_infinite_bombs_are_opt_in_and_independent_of_shop_and_invincibility(self):
+        self.mod.mkdir(parents=True)
+        self.config.write_text("freeShop=1\ninvincible=1\n")
+        self.obj.load_config()
+        self.assertFalse(self.obj.variables["infinite_bombs"].get())
+        self.obj.variables["infinite_bombs"].set(True)
+        self.obj.write_config()
+        self.assertIn("infiniteBombs=1\n", self.config.read_text())
+        other = subject()
+        other.load_config()
+        self.assertTrue(other.variables["infinite_bombs"].get())
+        other.variables["infinite_bombs"].set(False)
+        other.write_config()
+        for line in ("infiniteBombs=0", "invincible=1", "freeShop=1"):
+            self.assertIn(line, self.config.read_text().splitlines())
+
+    def test_exit_direction_setting_round_trips(self):
+        self.obj.variables["indicate_exit"].set(True)
+        self.obj.write_config()
+        self.assertIn("indicateExit=1\n", self.config.read_text())
+
+        self.obj.variables["indicate_exit"].set(False)
+        self.obj.load_config()
+        self.assertTrue(self.obj.variables["indicate_exit"].get())
 
     def test_invalid_persisted_numbers_fall_back_to_valid_defaults(self):
         self.mod.mkdir(parents=True)
         self.config.write_text(
-            "coinsMultiplier=nan\nvisionRadius=101\nmaxHealthValue=inf\n"
+            "coinsMultiplier=nan\nvisionRadius=21\nmaxHealthValue=inf\n"
             "coinsValue=-1\nitemRequest=torch_obsidian\nitemRequestId=4\n"
         )
         self.obj.load_config()
-        self.assertEqual(self.obj.coins_multiplier_value.get(), "2")
+        self.assertEqual(self.obj.coins_multiplier_value.get(), "1")
         self.assertEqual(self.obj.max_health_value.get(), "3")
         self.assertEqual(self.obj.vision_radius_value.get(), "0")
         self.assertEqual(self.obj.coins_value.get(), "999")
         self.assertEqual(self.obj.pending_requests["itemRequest"], "torch_obsidian")
         self.assertEqual(self.obj.item_request_id, 4)
+
 
     def test_repair_old_versions_backs_up_and_preserves_other_mods(self):
         text = (
@@ -148,6 +181,35 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(all(path.read_text() == text for path in backups))
         self.obj.ensure_mod_enabled()
         self.assertEqual(list(self.backup.glob("*.bak")), backups)
+
+    def test_repair_userconfig_json_version_and_preserve_other_mods(self):
+        path = self.save / "userconfig.json"
+        original = json.dumps({
+            "wos": {
+                "game": {
+                    "mods": {
+                        "list": [
+                            {"name": "NecroDancerTrainer", "package": False, "version": "1.4.19"},
+                            {"name": "Patch", "package": True, "version": "4.2.1"},
+                        ]
+                    }
+                }
+            }
+        }, indent=4).encode("utf-8") + b"\n"
+        path.write_bytes(original)
+
+        self.obj.ensure_mod_enabled()
+
+        settings = json.loads(path.read_text(encoding="utf-8"))
+        mods = settings["wos"]["game"]["mods"]["list"]
+        self.assertEqual(mods[0]["version"], trainer.MOD_VERSION)
+        self.assertEqual(mods[1], {"name": "Patch", "package": True, "version": "4.2.1"})
+        backups = list(self.backup.glob("userconfig.json.before_trainer_*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), original)
+
+        self.obj.ensure_mod_enabled()
+        self.assertEqual(list(self.backup.glob("userconfig.json.before_trainer_*.bak")), backups)
 
     def test_loader_repair_preserves_crlf_and_backs_up_exact_bytes(self):
         path = self.save / "SynchronyOptions.lua"
@@ -423,6 +485,7 @@ class ConfigTests(unittest.TestCase):
     def test_game_directory_change_rebuilds_catalog_and_metadata(self):
         obj = SimpleNamespace(
             game_dir=None, item_metadata={"old": {}}, item_icon_cache={"old": object()},
+            character_icon_cache={"old": object()}, character_skin_icon_cache={"old": object()},
             item_catalog=[], character_catalog=[],
             load_item_catalog=Mock(return_value=[("new_item", "新物品")]),
             load_character_catalog=Mock(return_value=[("NewCharacter", "新角色")]),
@@ -432,6 +495,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(obj.character_catalog, [("NewCharacter", "新角色")])
         self.assertEqual(obj.item_metadata, {})
         self.assertEqual(obj.item_icon_cache, {})
+        self.assertEqual(obj.character_icon_cache, {})
 
     def test_nan_multiplier_is_rejected(self):
         self.obj.coins_multiplier_value.set("nan")
@@ -439,6 +503,31 @@ class ConfigTests(unittest.TestCase):
             trainer.Trainer.apply_coins_multiplier(self.obj)
         warning.assert_called_once()
         self.assertFalse(self.config.exists())
+
+
+class ModStatusTests(unittest.TestCase):
+    def test_current_session_mod_status_comes_from_game_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log_dir = root / "Necrodancer64"
+            log_dir.mkdir()
+            log = log_dir / "NecroDancer.log"
+            log.write_text("[ModLoader] game started\n", encoding="utf-8")
+            obj = SimpleNamespace(game_dir=root, trainer_mod_status_cache=None)
+            obj.skin_log_path = MethodType(trainer.Trainer.skin_log_path, obj)
+
+            self.assertIs(trainer.Trainer.trainer_mod_loaded(obj), False)
+
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write("[NecroDancerTrainer] script initialized\n")
+            self.assertIs(trainer.Trainer.trainer_mod_loaded(obj), True)
+
+    def test_current_session_mod_status_is_unknown_without_a_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            obj = SimpleNamespace(game_dir=root, trainer_mod_status_cache=None)
+            obj.skin_log_path = MethodType(trainer.Trainer.skin_log_path, obj)
+            self.assertIsNone(trainer.Trainer.trainer_mod_loaded(obj))
 
 
 class ProcessFinderTests(unittest.TestCase):
@@ -514,6 +603,7 @@ class ItemSearchTests(unittest.TestCase):
             ("torch_foresight", "torch_foresight"),
             ("spell_transform", "spell_transform"),
             ("head_glass_jaw", "head_glass_jaw"),
+            ("familiar_rat", "familiar_rat"),
             ("armor_obsidian", "黑曜石护甲"),
             ("head_miners_cap", "head_miners_cap"),
             ("feet_boots_explorers", "feet_boots_explorers"),
@@ -534,6 +624,21 @@ class ItemSearchTests(unittest.TestCase):
         self.assertEqual(len(item_ids), 291)
         self.assertEqual(broad_generated_names(item_ids), {})
 
+    def test_every_catalog_id_maps_to_a_unique_entity_type(self):
+        item_ids = fixture_item_ids()
+        entity_types = {
+            item_id: trainer.Trainer.item_entity_type(item_id)
+            for item_id in item_ids
+        }
+        self.assertTrue(all(entity_types.values()))
+        self.assertEqual(len(set(entity_types.values())), len(item_ids))
+        self.assertEqual(entity_types["torch_3"], "Torch3")
+        self.assertEqual(entity_types["familiar_rat"], "FamiliarRat")
+        self.assertEqual(
+            entity_types["weapon_obsidian_warhammer"],
+            "WeaponObsidianWarhammer",
+        )
+
     def test_catalog_audit_flags_unknown_ids_that_fall_back(self):
         self.assertEqual(
             broad_generated_names(["weapon_unknown_relic"]),
@@ -547,7 +652,11 @@ class ItemSearchTests(unittest.TestCase):
             "scroll_earthquake": "地震卷轴",
             "ring_charisma": "魅力戒指",
             "tome_shield": "护盾法典",
+            "familiar_dove": "鸽子使魔",
+            "familiar_ice_spirit": "冰灵使魔",
             "familiar_shopkeeper": "店主使魔",
+            "familiar_shield": "护盾使魔",
+            "familiar_rat": "老鼠使魔",
             "food_magic_2": "魔法奶酪",
             "weapon_cat": "九尾鞭",
             "weapon_blunderbuss": "短铳",
@@ -661,6 +770,19 @@ class ItemSearchTests(unittest.TestCase):
         warning.assert_not_called()
         obj.request_item.assert_called_once_with("靴")
 
+    def test_apply_item_resolves_summon_familiar_name(self):
+        obj = SimpleNamespace(
+            item_value=Value("老鼠使魔"),
+            item_catalog=self.item_catalog,
+            item_aliases=self.obj.item_aliases,
+            resolve_catalog_value=trainer.Trainer.resolve_catalog_value,
+            request_item=Mock(),
+        )
+        with patch.object(trainer.messagebox, "showwarning") as warning:
+            trainer.Trainer.apply_item(obj)
+        warning.assert_not_called()
+        obj.request_item.assert_called_once_with("familiar_rat")
+
     def test_apply_character_does_not_resolve_generated_item_fallback(self):
         obj = SimpleNamespace(
             character_search=Value("游戏道具"),
@@ -687,6 +809,30 @@ class ItemSearchTests(unittest.TestCase):
                 ),
                 internal,
             )
+
+
+class CharacterCatalogTests(unittest.TestCase):
+    def test_catalog_matches_requested_roster(self):
+        self.assertEqual(
+            [key for key, _ in trainer.Trainer.load_character_catalog()],
+            "Melody Cadence Aria Dorian Eli Monk Dove Coda Bolt Bard Diamond Nocturna "
+            "Tempo Reaper Chaunter Klarinetta Suzu Mary Coldsteel_Coldsteel Goldman_Goldman".split(),
+        )
+
+    def test_character_icon_uses_character_id_sprite_mapping(self):
+        for character_id, sprite_index in (("Dove", 6), ("Coda", 7), ("Tempo", 13), ("Reaper", 14)):
+            with self.subTest(character_id=character_id):
+                preview = Mock(return_value=object())
+                obj = SimpleNamespace(
+                    character_icon_cache={}, character_sprite_preview=preview, game_dir=None,
+                )
+                result = trainer.Trainer.character_icon(obj, character_id, 64, 64)
+                sprites = preview.call_args.args[0]
+                self.assertIs(result, preview.return_value)
+                self.assertEqual(
+                    sprites["body"]["texture"],
+                    f"ext/entities/char{sprite_index}_armor_body.png",
+                )
 
 
 class ItemTests(unittest.TestCase):
@@ -717,6 +863,35 @@ class ItemTests(unittest.TestCase):
     def test_mod_version_comes_from_manifest(self):
         data = json.loads((trainer.MOD_SOURCE_DIR / "mod.json").read_text())
         self.assertEqual(trainer.MOD_VERSION, data["version"])
+
+
+class SkinCatalogTests(unittest.TestCase):
+    def test_catalog_entry_decodes_native_sprite_metadata(self):
+        fields = ["3", "Bard", "bard_default", "吟游诗人", "true"]
+        fields.extend(["ext/entities/char10_armor_body.png", "4", "8", "24", "26", "-1", "1"])
+        fields.extend(["ext/entities/char10_heads.png", "0", "0", "24", "26", "0", "0"])
+        parsed = trainer.Trainer.parse_skin_catalog_log_line(
+            "[trainer] skinCatalogEntry=" + "\t".join(fields) + "\n", 3, "Bard",
+        )
+        self.assertEqual(parsed["kind"], "entry")
+        self.assertEqual(parsed["skin"]["name"], "吟游诗人")
+        self.assertTrue(parsed["skin"]["default"])
+        self.assertEqual(
+            parsed["skin"]["sprites"]["body"],
+            {
+                "texture": "ext/entities/char10_armor_body.png", "x": 4, "y": 8,
+                "width": 24, "height": 26, "offsetX": -1, "offsetY": 1,
+            },
+        )
+
+    def test_catalog_done_requires_matching_request_and_character(self):
+        line = "[trainer] skinCatalogDone=3\tBard\t2\tbard_alt\n"
+        self.assertEqual(
+            trainer.Trainer.parse_skin_catalog_log_line(line, 3, "Bard"),
+            {"kind": "done", "count": 2, "selected": "bard_alt"},
+        )
+        self.assertIsNone(trainer.Trainer.parse_skin_catalog_log_line(line, 2, "Bard"))
+        self.assertIsNone(trainer.Trainer.parse_skin_catalog_log_line(line, 3, "Cadence"))
 
 
 if __name__ == "__main__":
